@@ -13,6 +13,64 @@ BASE_URL = os.getenv("OPENROUTER_BASE_URL", default="https://openrouter.ai/api/v
 # CodeCrafters sets OPENROUTER_MODEL to anthropic/claude-haiku-4.5 when it runs your tests. Locally, you can set it to any model.
 MODEL = os.getenv("OPENROUTER_MODEL", default="anthropic/claude-haiku-4.5")
 
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "Read",
+            "description": "Read and return the contents of a file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": {
+                        "type": "string",
+                        "description": "The path to the file to read"
+                    }
+                },
+                "required": ["file_path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "Write",
+            "description": "Write content to a file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": {
+                        "type": "string",
+                        "description": "The path to the file to write"
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "The content to write to the file"
+                    }
+                },
+                "required": ["file_path", "content"]
+            }
+        }
+    },
+]
+
+
+def execute_tool(tool_call):
+    """Run one tool call and return its result as a string."""
+    arguments = json.loads(tool_call.function.arguments)
+    if tool_call.function.name == "Read":
+        with open(arguments["file_path"]) as f:
+            return f.read()
+    if tool_call.function.name == "Write":
+        # Create parent directories if the path has any that don't exist yet.
+        directory = os.path.dirname(arguments["file_path"])
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        with open(arguments["file_path"], "w") as f:
+            f.write(arguments["content"])
+        return f"Wrote {len(arguments['content'])} bytes to {arguments['file_path']}"
+    raise ValueError(f"Unknown tool: {tool_call.function.name}")
+
 
 def main():
     p = argparse.ArgumentParser()
@@ -24,45 +82,40 @@ def main():
 
     client = OpenAI(api_key=API_KEY, base_url=BASE_URL)
 
-    chat = client.chat.completions.create(
-        model=MODEL,
-        messages=[{"role": "user", "content": args.p}],
-        tools=[{
-            "type": "function",
-            "function": {
-                "name": "Read",
-                "description": "Read and return the contents of a file",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "file_path": {
-                            "type": "string",
-                            "description": "The path to the file to read"
-                        }
-                    },
-                    "required": ["file_path"]
-                }
-            }
-        }]
-    )
+    # The conversation history. It persists across loop iterations and grows:
+    # user prompt, assistant replies, tool results, assistant replies, ...
+    messages = [{"role": "user", "content": args.p}]
 
-    if not chat.choices or len(chat.choices) == 0:
-        raise RuntimeError("no choices in response")
+    while True:
+        chat = client.chat.completions.create(
+            model=MODEL,
+            messages=messages,
+            tools=TOOLS,
+        )
 
-    message = chat.choices[0].message
+        if not chat.choices or len(chat.choices) == 0:
+            raise RuntimeError("no choices in response")
 
-    if message.tool_calls:
-        # The model wants to use a tool. This stage: execute the first call.
-        tool_call = message.tool_calls[0]
-        if tool_call.function.name == "Read":
-            # arguments arrives as a JSON string, so parse it into a dict.
-            arguments = json.loads(tool_call.function.arguments)
-            with open(arguments["file_path"]) as f:
-                # Write the raw contents exactly — no extra newline, no labels.
-                sys.stdout.write(f.read())
-    else:
-        # Text-only response: print the model's reply.
-        print(message.content)
+        message = chat.choices[0].message
+
+        # Record the assistant's response in the history, tool calls and all.
+        # model_dump() turns the SDK object back into the plain dict the API expects.
+        messages.append(message.model_dump(exclude_none=True))
+
+        if not message.tool_calls:
+            # No tools requested: this is the final answer.
+            print(message.content)
+            break
+
+        # Execute each requested tool and feed the result back to the model
+        # instead of printing it. The tool_call_id links result to request.
+        for tool_call in message.tool_calls:
+            result = execute_tool(tool_call)
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": result,
+            })
 
 
 if __name__ == "__main__":
