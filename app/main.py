@@ -7,13 +7,18 @@ import sys
 
 from openai import OpenAI
 
-# Supplied by the challenge at app/lsp_client.py. Guarded so this file
-# still runs where the client isn't present (it then counts as
-# unconfigured, same as from_environment() returning None).
+# Supplied by the challenge at app/lsp_client.py, next to this file.
+# The fallback path insert matters: depending on how the program is
+# launched, this file's directory may not be on sys.path, and a silent
+# import failure would leave the LSP tool unadvertised with no error.
 try:
     from lsp_client import LSPClient
 except ImportError:
-    LSPClient = None
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        from lsp_client import LSPClient
+    except ImportError:
+        LSPClient = None
 
 # CodeCrafters sets OPENROUTER_API_KEY and OPENROUTER_BASE_URL when it runs your tests.
 # To run your program locally, set OPENROUTER_API_KEY to your own OpenRouter key.
@@ -117,7 +122,7 @@ LSP_TOOL = {
     "type": "function",
     "function": {
         "name": "LSP",
-        "description": "Returns the file, line, and character where a symbol is defined.",
+        "description": "Find where a symbol at a given file position is defined. Input line and character are one-based UTF-16; returned ranges are zero-based. Add 1 to each returned coordinate before reusing it as input.",
         "parameters": {
             "type": "object",
             "properties": {
