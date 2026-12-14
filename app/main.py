@@ -172,6 +172,12 @@ def execute_tool(tool_call, skills=(), client=None, lsp_client=None):
                 os.makedirs(directory, exist_ok=True)
             with open(arguments["file_path"], "w") as f:
                 f.write(arguments["content"])
+            # The save succeeded; now push the new text to the language
+            # server (if connected) before reporting back, so the next
+            # lookup answers from the edited code, not the stale copy.
+            lsp_sync_write(
+                lsp_client, arguments["file_path"], arguments["content"]
+            )
             return f"Wrote {len(arguments['content'])} bytes to {arguments['file_path']}"
         if tool_call.function.name == "Bash":
             # shell=True so the command runs exactly as the model wrote it,
@@ -228,27 +234,33 @@ def execute_tool(tool_call, skills=(), client=None, lsp_client=None):
         return f"Error: {e}"
 
 
-# URIs already opened with the language server this run. The server
-# remembers documents for the connection and rejects a second didOpen
-# for the same URI, so each file is opened exactly once.
-OPENED_DOCUMENTS = set()
+# Documents open on the language server this run: URI -> current
+# version. Navigation and Write share this state so they always agree
+# on which documents are open and which copy is newest. The server
+# rejects a second didOpen for the same URI, so each file is opened
+# exactly once; later edits go out as didChange with version + 1.
+DOCUMENT_VERSIONS = {}
 
 
-def lsp_open_document(lsp_client, file_path):
-    """Resolve a path to its file URI, opening it with the server first.
-
-    The server needs a document's contents before its first lookup and
-    rejects a second didOpen for the same URI, so each file is opened
-    exactly once per run, and only marked open after the notification
-    succeeds.
-    """
+def lsp_document_uri(file_path):
+    """Resolve a path (absolute, or relative to the working directory)
+    to the absolute file URI the language server knows it by."""
     path = Path(file_path)
     if not path.is_absolute():
         path = Path.cwd() / path
     path = path.resolve()
     # as_uri() percent-encodes special characters (spaces and the like).
-    uri = path.as_uri()
-    if uri not in OPENED_DOCUMENTS:
+    return path, path.as_uri()
+
+
+def lsp_open_document(lsp_client, file_path):
+    """Resolve a path to its file URI, opening it with the server first.
+
+    The server needs a document's contents before its first lookup.
+    The version is recorded only after the notification succeeds.
+    """
+    path, uri = lsp_document_uri(file_path)
+    if uri not in DOCUMENT_VERSIONS:
         lsp_client.notify("textDocument/didOpen", {
             "textDocument": {
                 "uri": uri,
@@ -259,8 +271,45 @@ def lsp_open_document(lsp_client, file_path):
                 "text": path.read_text(),
             }
         })
-        OPENED_DOCUMENTS.add(uri)
+        DOCUMENT_VERSIONS[uri] = 1
     return uri
+
+
+def lsp_sync_write(lsp_client, file_path, content):
+    """Synchronize a saved file with the language server.
+
+    The server holds the text from didOpen, not what's on disk, so a
+    Write must push the new contents or later lookups answer from
+    stale code. Already-open documents get a full-text didChange with
+    the next version; a file the server hasn't seen gets didOpen with
+    the saved contents. Files outside the client's language mapping
+    are not the server's business.
+    """
+    if lsp_client is None:
+        return
+    path, uri = lsp_document_uri(file_path)
+    language_id = lsp_client.extension_to_language.get(path.suffix)
+    if language_id is None:
+        return
+    if uri in DOCUMENT_VERSIONS:
+        version = DOCUMENT_VERSIONS[uri] + 1
+        lsp_client.notify("textDocument/didChange", {
+            "textDocument": {"uri": uri, "version": version},
+            "contentChanges": [{"text": content}],
+        })
+        # Advance the recorded version only after the notification
+        # succeeds, so a failed sync doesn't burn a version number.
+        DOCUMENT_VERSIONS[uri] = version
+    else:
+        lsp_client.notify("textDocument/didOpen", {
+            "textDocument": {
+                "uri": uri,
+                "languageId": language_id,
+                "version": 1,
+                "text": content,
+            }
+        })
+        DOCUMENT_VERSIONS[uri] = 1
 
 
 def lsp_location_parts(location):
@@ -557,6 +606,16 @@ def main():
     tools = TOOLS + ([SKILL_TOOL] if skills else [])
     if lsp_client is not None:
         tools = tools + [LSP_TOOL]
+        # Edits made through Bash never reach the language server, so
+        # steer the model to Write whenever LSP lookups are in play.
+        messages.insert(0, {
+            "role": "system",
+            "content": (
+                "A language server is connected. Use the Write tool for "
+                "all file edits so the server's copy stays in sync; "
+                "edits made through Bash would leave its answers stale."
+            ),
+        })
 
     messages.append({"role": "user", "content": args.p})
 
