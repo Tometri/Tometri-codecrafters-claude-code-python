@@ -103,7 +103,7 @@ SKILL_TOOL = {
 }
 
 
-def execute_tool(tool_call, skills=()):
+def execute_tool(tool_call, skills=(), client=None):
     """Run one tool call and return its result as a string.
 
     Failures return an "Error: ..." string instead of raising: the model
@@ -157,6 +157,10 @@ def execute_tool(tool_call, skills=()):
             content, _found = substitute_arguments(
                 load_skill_body(skill), arguments.get("args", "")
             )
+            if skill.get("context") == "fork":
+                # The skill asks for a subagent: its body never enters
+                # this conversation. Only the answer comes back.
+                return run_forked_skill(client, skill, content, skills)
             skill_dir = os.path.dirname(skill["path"])
             header = (
                 f"Skill: {skill['name']} (located at {skill_dir})\n"
@@ -219,6 +223,9 @@ def discover_skills():
             # folder is a safe fallback if frontmatter omits it.
             "name": frontmatter.get("name", entry),
             "description": frontmatter.get("description", ""),
+            # "fork" means the skill runs in a subagent with its own
+            # conversation instead of loading into the main one.
+            "context": str(frontmatter.get("context", "")).strip().lower(),
             "path": skill_md,
         })
     return skills
@@ -275,6 +282,67 @@ def substitute_arguments(body, arguments):
     return text, found
 
 
+def run_agent(client, messages, tools, skills):
+    """Run the agent loop over a conversation until a final answer.
+
+    The main conversation and every subagent run this same loop; only
+    the messages list (and the tools on offer) differ. Returns the
+    final answer text, or None if the iteration cap was hit.
+    """
+    for _ in range(MAX_ITERATIONS):
+        chat = client.chat.completions.create(
+            model=MODEL,
+            messages=messages,
+            tools=tools,
+        )
+
+        if not chat.choices or len(chat.choices) == 0:
+            raise RuntimeError("no choices in response")
+
+        message = chat.choices[0].message
+
+        # Record the assistant's response in the history, tool calls and all.
+        # model_dump() turns the SDK object back into the plain dict the API expects.
+        messages.append(message.model_dump(exclude_none=True))
+
+        if not message.tool_calls:
+            # No tools requested: this is the final answer.
+            return message.content or ""
+
+        # Execute each requested tool and feed the result back to the model
+        # instead of printing it. The tool_call_id links result to request.
+        for tool_call in message.tool_calls:
+            result = execute_tool(tool_call, skills, client)
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": result,
+            })
+
+    return None
+
+
+def run_forked_skill(client, skill, body, skills):
+    """Run a context: fork skill in a subagent and return its answer.
+
+    The subagent's conversation starts empty: it receives the skill's
+    body and nothing else — not the question that triggered it, not the
+    catalog. It gets the base tools but not the Skill tool, so a forked
+    skill can't fork again. Only the answer crosses back.
+    """
+    subagent_messages = [{"role": "user", "content": body}]
+    answer = run_agent(client, subagent_messages, TOOLS, skills)
+    if answer is None:
+        return (
+            f"Error: skill {skill['name']} ran in a separate context "
+            f"but produced no answer within {MAX_ITERATIONS} iterations."
+        )
+    return (
+        f"Skill {skill['name']} ran in a separate context "
+        f"and returned: {answer}"
+    )
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("-p", required=True)
@@ -322,8 +390,16 @@ def main():
     while index < len(tokens):
         token = tokens[index]
         if token.startswith("/") and token[1:] in skills_by_name:
-            invoked.append(skills_by_name[token[1:]])
+            skill = skills_by_name[token[1:]]
+            if skill.get("context") == "fork" and invoked:
+                # A forked skill ends a stacking run: it is never
+                # expanded alongside another, so it and everything
+                # after it become argument text.
+                break
+            invoked.append(skill)
             index += 1
+            if skill.get("context") == "fork":
+                break
         else:
             break
     if invoked:
@@ -336,6 +412,16 @@ def main():
             content, found = substitute_arguments(
                 load_skill_body(skill), arguments
             )
+            if skill.get("context") == "fork":
+                # Slash-invoking a forked skill runs its subagent; the
+                # answer, not the body, enters this conversation.
+                messages.append({
+                    "role": "user",
+                    "content": run_forked_skill(
+                        client, skill, content, skills
+                    ),
+                })
+                continue
             if arguments and not found:
                 # The body takes no placeholders: pass the request along
                 # after the instructions so it isn't lost.
@@ -354,41 +440,16 @@ def main():
                 "content": header + "\n\n" + content,
             })
 
-    for _ in range(MAX_ITERATIONS):
-        chat = client.chat.completions.create(
-            model=MODEL,
-            messages=messages,
-            tools=tools,
+    answer = run_agent(client, messages, tools, skills)
+    if answer is None:
+        # The model never stopped requesting tools. Say so on stderr
+        # (stdout stays clean) instead of looping until quota or timeout.
+        print(
+            f"Stopped after {MAX_ITERATIONS} iterations without a final answer.",
+            file=sys.stderr,
         )
-
-        if not chat.choices or len(chat.choices) == 0:
-            raise RuntimeError("no choices in response")
-
-        message = chat.choices[0].message
-
-        # Record the assistant's response in the history, tool calls and all.
-        # model_dump() turns the SDK object back into the plain dict the API expects.
-        messages.append(message.model_dump(exclude_none=True))
-
-        if not message.tool_calls:
-            # No tools requested: this is the final answer.
-            print(message.content or "")
-            return
-
-        # Execute each requested tool and feed the result back to the model
-        # instead of printing it. The tool_call_id links result to request.
-        for tool_call in message.tool_calls:
-            result = execute_tool(tool_call, skills)
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tool_call.id,
-                "content": result,
-            })
-
-    # The model never stopped requesting tools. Say so on stderr (stdout
-    # stays clean) and exit instead of looping until quota or timeout.
-    print(f"Stopped after {MAX_ITERATIONS} iterations without a final answer.",
-          file=sys.stderr)
+        return
+    print(answer)
 
 
 if __name__ == "__main__":
