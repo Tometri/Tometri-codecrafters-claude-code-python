@@ -254,23 +254,38 @@ def main():
 
     messages.append({"role": "user", "content": args.p})
 
-    # Skill invocation: a prompt like "/beacon" (optionally followed by
-    # arguments) loads that skill's body into the conversation. Only the
-    # invoked skill's body is loaded — every other skill stays at level 1.
-    if args.p.startswith("/"):
-        parts = args.p[1:].split(None, 1)
-        invoked_name = parts[0] if parts else ""
-        invoked = next((s for s in skills if s["name"] == invoked_name), None)
-        if invoked is not None:
-            arguments = parts[1] if len(parts) > 1 else ""
+    # Skill invocation: a prompt may stack skills at the start —
+    # "/apple /grape 4127" loads both bodies, and the trailing text
+    # reaches each as $ARGUMENTS. Expansion runs from the start of the
+    # prompt: every token that names a skill is expanded, and the first
+    # token that doesn't ends the run. That token and everything after
+    # it become the argument text for every expanded skill.
+    skills_by_name = {s["name"]: s for s in skills}
+    tokens = args.p.split()
+    invoked = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token.startswith("/") and token[1:] in skills_by_name:
+            invoked.append(skills_by_name[token[1:]])
+            index += 1
+        else:
+            break
+    if invoked:
+        arguments = " ".join(tokens[index:])
+        # Replace the raw prompt with one user message per invoked skill,
+        # each substituted separately with the same argument text. Skills
+        # that weren't invoked stay at level 1: name + description only.
+        messages.pop()
+        for skill in invoked:
             content, found = substitute_arguments(
-                load_skill_body(invoked), arguments
+                load_skill_body(skill), arguments
             )
             if arguments and not found:
                 # The body takes no placeholders: pass the request along
                 # after the instructions so it isn't lost.
                 content += "\n\n" + arguments
-            messages[-1] = {"role": "user", "content": content}
+            messages.append({"role": "user", "content": content})
 
     for _ in range(MAX_ITERATIONS):
         chat = client.chat.completions.create(
