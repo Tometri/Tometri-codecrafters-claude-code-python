@@ -124,13 +124,13 @@ LSP_TOOL = {
     "type": "function",
     "function": {
         "name": "LSP",
-        "description": "Find where a symbol at a given file position is defined. Input line and character are one-based UTF-16; returned ranges are zero-based. Add 1 to each returned coordinate before reusing it as input.",
+        "description": "Find where a symbol at a given file position is defined (goToDefinition) or where it is used (findReferences). Input line and character are one-based UTF-16; results are reported with one-based positions too.",
         "parameters": {
             "type": "object",
             "properties": {
                 "operation": {
                     "type": "string",
-                    "enum": ["goToDefinition"]
+                    "enum": ["goToDefinition", "findReferences"]
                 },
                 "filePath": {
                     "type": "string",
@@ -220,7 +220,7 @@ def execute_tool(tool_call, skills=(), client=None, lsp_client=None):
             )
             return header + "\n\n" + content
         if tool_call.function.name == "LSP":
-            return lsp_go_to_definition(lsp_client, arguments)
+            return lsp_lookup(lsp_client, arguments)
         return f"Error: unknown tool: {tool_call.function.name}"
     except subprocess.TimeoutExpired:
         return f"Error: command timed out after {BASH_TIMEOUT_SECONDS} seconds"
@@ -234,28 +234,21 @@ def execute_tool(tool_call, skills=(), client=None, lsp_client=None):
 OPENED_DOCUMENTS = set()
 
 
-def lsp_go_to_definition(lsp_client, arguments):
-    """Resolve a symbol's definition through the language server.
+def lsp_open_document(lsp_client, file_path):
+    """Resolve a path to its file URI, opening it with the server first.
 
-    The model's input is one-based (editor-style); LSP positions are
-    zero-based. Convert on the way in, and convert the returned range
-    back to one-based on the way out.
+    The server needs a document's contents before its first lookup and
+    rejects a second didOpen for the same URI, so each file is opened
+    exactly once per run, and only marked open after the notification
+    succeeds.
     """
-    if lsp_client is None:
-        return "Error: LSP client is not connected"
-    if arguments.get("operation") != "goToDefinition":
-        return f"Error: unsupported LSP operation: {arguments.get('operation')}"
-
-    path = Path(arguments["filePath"])
+    path = Path(file_path)
     if not path.is_absolute():
         path = Path.cwd() / path
     path = path.resolve()
     # as_uri() percent-encodes special characters (spaces and the like).
     uri = path.as_uri()
-
     if uri not in OPENED_DOCUMENTS:
-        # The server needs the document's contents before its first
-        # lookup. Mark it open only after the notification succeeds.
         lsp_client.notify("textDocument/didOpen", {
             "textDocument": {
                 "uri": uri,
@@ -267,35 +260,86 @@ def lsp_go_to_definition(lsp_client, arguments):
             }
         })
         OPENED_DOCUMENTS.add(uri)
+    return uri
 
-    result = lsp_client.request("textDocument/definition", {
-        "textDocument": {"uri": uri},
-        "position": {
-            "line": arguments["line"] - 1,
-            "character": arguments["character"] - 1,
-        },
-    })
 
-    # The server may return one location, a list of them, or none.
-    if isinstance(result, list):
-        if not result:
-            return "No definition found"
-        result = result[0]
-    if not result:
-        return "No definition found"
-
-    target_uri = result.get("uri") or result.get("targetUri")
+def lsp_location_parts(location):
+    """Split an LSP location into (relative path, one-based line, character)."""
+    target_uri = location.get("uri") or location.get("targetUri")
     target_range = (
-        result.get("range")
-        or result.get("targetSelectionRange")
-        or result.get("targetRange")
+        location.get("range")
+        or location.get("targetSelectionRange")
+        or location.get("targetRange")
     )
     start = target_range["start"]
     target_path = Path(
         urllib.parse.unquote(urllib.parse.urlparse(target_uri).path)
     )
     relative = os.path.relpath(target_path, Path.cwd())
-    return f"Defined in {relative}:{start['line'] + 1}:{start['character'] + 1}"
+    return relative, start["line"] + 1, start["character"] + 1
+
+
+def lsp_lookup(lsp_client, arguments):
+    """Run an LSP operation for the model.
+
+    The model's input is one-based (editor-style); LSP positions are
+    zero-based. Convert on the way in, and convert returned ranges
+    back to one-based on the way out.
+    """
+    if lsp_client is None:
+        return "Error: LSP client is not connected"
+    operation = arguments.get("operation")
+    if operation not in ("goToDefinition", "findReferences"):
+        return f"Error: unsupported LSP operation: {operation}"
+
+    uri = lsp_open_document(lsp_client, arguments["filePath"])
+    position = {
+        "line": arguments["line"] - 1,
+        "character": arguments["character"] - 1,
+    }
+
+    if operation == "goToDefinition":
+        result = lsp_client.request("textDocument/definition", {
+            "textDocument": {"uri": uri},
+            "position": position,
+        })
+        # The server may return one location, a list of them, or none.
+        if isinstance(result, list):
+            if not result:
+                return "No definition found"
+            result = result[0]
+        if not result:
+            return "No definition found"
+        relative, line, character = lsp_location_parts(result)
+        return f"Defined in {relative}:{line}:{character}"
+
+    # findReferences: includeDeclaration asks for the symbol's own
+    # declaration along with its uses.
+    result = lsp_client.request("textDocument/references", {
+        "textDocument": {"uri": uri},
+        "position": position,
+        "context": {"includeDeclaration": True},
+    })
+    if not result:
+        return "No references found"
+
+    # Group by file, keeping every location: several references in one
+    # file stay separate entries.
+    by_file = {}
+    for location in result:
+        relative, line, character = lsp_location_parts(location)
+        by_file.setdefault(relative, []).append((line, character))
+
+    total = sum(len(positions) for positions in by_file.values())
+    lines = [
+        f"Found {total} references across {len(by_file)} files:"
+    ]
+    for relative, positions in by_file.items():
+        lines.append("")
+        lines.append(f"{relative}:")
+        for line, character in sorted(positions):
+            lines.append(f"  Line {line}:{character}")
+    return "\n".join(lines)
 
 
 def parse_frontmatter(text):
