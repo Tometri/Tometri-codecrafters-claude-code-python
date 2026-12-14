@@ -14,6 +14,11 @@ BASE_URL = os.getenv("OPENROUTER_BASE_URL", default="https://openrouter.ai/api/v
 # CodeCrafters sets OPENROUTER_MODEL to anthropic/claude-haiku-4.5 when it runs your tests. Locally, you can set it to any model.
 MODEL = os.getenv("OPENROUTER_MODEL", default="anthropic/claude-haiku-4.5")
 
+# Safety rails for the loop. A model that keeps requesting tools forever
+# would otherwise burn API quota (or hang the tester) with no exit.
+MAX_ITERATIONS = 25
+BASH_TIMEOUT_SECONDS = 30
+
 TOOLS = [
     {
         "type": "function",
@@ -74,35 +79,101 @@ TOOLS = [
 
 
 def execute_tool(tool_call):
-    """Run one tool call and return its result as a string."""
-    arguments = json.loads(tool_call.function.arguments)
-    if tool_call.function.name == "Read":
-        with open(arguments["file_path"]) as f:
-            return f.read()
-    if tool_call.function.name == "Write":
-        # Create parent directories if the path has any that don't exist yet.
-        directory = os.path.dirname(arguments["file_path"])
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        with open(arguments["file_path"], "w") as f:
-            f.write(arguments["content"])
-        return f"Wrote {len(arguments['content'])} bytes to {arguments['file_path']}"
-    if tool_call.function.name == "Bash":
-        # shell=True so the command runs exactly as the model wrote it,
-        # in this program's working directory. Capture both streams:
-        # the model needs stderr to understand failures.
-        result = subprocess.run(
-            arguments["command"],
-            shell=True,
-            capture_output=True,
-            text=True,
-        )
-        output = result.stdout + result.stderr
-        if output:
-            return output
-        # Silent success (e.g. rm): tell the model it worked.
-        return f"Command completed with exit code {result.returncode}"
-    raise ValueError(f"Unknown tool: {tool_call.function.name}")
+    """Run one tool call and return its result as a string.
+
+    Failures return an "Error: ..." string instead of raising: the model
+    sees what went wrong in the tool result and can recover (fix the path,
+    try another command) instead of the whole program crashing.
+    """
+    try:
+        arguments = json.loads(tool_call.function.arguments)
+        if tool_call.function.name == "Read":
+            with open(arguments["file_path"]) as f:
+                return f.read()
+        if tool_call.function.name == "Write":
+            # Create parent directories if the path has any that don't exist yet.
+            directory = os.path.dirname(arguments["file_path"])
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            with open(arguments["file_path"], "w") as f:
+                f.write(arguments["content"])
+            return f"Wrote {len(arguments['content'])} bytes to {arguments['file_path']}"
+        if tool_call.function.name == "Bash":
+            # shell=True so the command runs exactly as the model wrote it,
+            # in this program's working directory. Capture both streams:
+            # the model needs stderr to understand failures. The timeout
+            # keeps a hung command from hanging the whole agent.
+            result = subprocess.run(
+                arguments["command"],
+                shell=True,
+                capture_output=True,
+                text=True,
+                timeout=BASH_TIMEOUT_SECONDS,
+            )
+            output = result.stdout + result.stderr
+            if output:
+                return output
+            # Silent success (e.g. rm): tell the model it worked.
+            return f"Command completed with exit code {result.returncode}"
+        return f"Error: unknown tool: {tool_call.function.name}"
+    except subprocess.TimeoutExpired:
+        return f"Error: command timed out after {BASH_TIMEOUT_SECONDS} seconds"
+    except (json.JSONDecodeError, KeyError, OSError) as e:
+        return f"Error: {e}"
+
+
+def parse_frontmatter(text):
+    """Split a SKILL.md into (frontmatter dict, body string).
+
+    Frontmatter is the YAML between the opening and closing --- markers;
+    everything after the closing marker is the body. Returns ({}, text)
+    when there is no frontmatter.
+    """
+    if not text.startswith("---"):
+        return {}, text
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return {}, text
+    raw_frontmatter, body = parts[1], parts[2]
+    try:
+        import yaml
+        frontmatter = yaml.safe_load(raw_frontmatter) or {}
+    except ImportError:
+        # PyYAML isn't installed: parse simple "key: value" lines by hand.
+        # Enough for name/description; nested YAML would need the real parser.
+        frontmatter = {}
+        for line in raw_frontmatter.splitlines():
+            if ":" in line and not line.startswith((" ", "\t")):
+                key, _, value = line.partition(":")
+                frontmatter[key.strip()] = value.strip().strip("\"'")
+    return frontmatter, body.strip()
+
+
+def discover_skills():
+    """Find skills under .claude/skills/ and read their frontmatter.
+
+    Progressive disclosure, level 1: only name + description are loaded
+    now (~100 tokens per skill). Bodies stay on disk until a skill is
+    actually invoked.
+    """
+    skills = []
+    skills_dir = os.path.join(".claude", "skills")
+    if not os.path.isdir(skills_dir):
+        return skills
+    for entry in sorted(os.listdir(skills_dir)):
+        skill_md = os.path.join(skills_dir, entry, "SKILL.md")
+        if not os.path.isfile(skill_md):
+            continue
+        with open(skill_md) as f:
+            frontmatter, _body = parse_frontmatter(f.read())
+        skills.append({
+            # The standard requires name to match the folder name, so the
+            # folder is a safe fallback if frontmatter omits it.
+            "name": frontmatter.get("name", entry),
+            "description": frontmatter.get("description", ""),
+            "path": skill_md,
+        })
+    return skills
 
 
 def main():
@@ -116,10 +187,22 @@ def main():
     client = OpenAI(api_key=API_KEY, base_url=BASE_URL)
 
     # The conversation history. It persists across loop iterations and grows:
-    # user prompt, assistant replies, tool results, assistant replies, ...
-    messages = [{"role": "user", "content": args.p}]
+    # system prompt, user prompt, assistant replies, tool results, ...
+    messages = []
 
-    while True:
+    # Advertise skills (level 1 disclosure): name + description only,
+    # never the bodies. The model picks from this list; the full
+    # instructions load only when a skill is invoked.
+    skills = discover_skills()
+    if skills:
+        lines = ["You have access to the following skills:", ""]
+        for skill in skills:
+            lines.append(f"- {skill['name']}: {skill['description']}")
+        messages.append({"role": "system", "content": "\n".join(lines)})
+
+    messages.append({"role": "user", "content": args.p})
+
+    for _ in range(MAX_ITERATIONS):
         chat = client.chat.completions.create(
             model=MODEL,
             messages=messages,
@@ -137,8 +220,8 @@ def main():
 
         if not message.tool_calls:
             # No tools requested: this is the final answer.
-            print(message.content)
-            break
+            print(message.content or "")
+            return
 
         # Execute each requested tool and feed the result back to the model
         # instead of printing it. The tool_call_id links result to request.
@@ -149,6 +232,11 @@ def main():
                 "tool_call_id": tool_call.id,
                 "content": result,
             })
+
+    # The model never stopped requesting tools. Say so on stderr (stdout
+    # stays clean) and exit instead of looping until quota or timeout.
+    print(f"Stopped after {MAX_ITERATIONS} iterations without a final answer.",
+          file=sys.stderr)
 
 
 if __name__ == "__main__":
