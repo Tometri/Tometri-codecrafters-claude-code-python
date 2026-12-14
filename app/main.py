@@ -285,7 +285,19 @@ def main():
                 # The body takes no placeholders: pass the request along
                 # after the instructions so it isn't lost.
                 content += "\n\n" + arguments
-            messages.append({"role": "user", "content": content})
+            # Disclosure level 3: bodies name bundled files (scripts/,
+            # references/, assets/) with paths relative to the skill's
+            # own folder. Naming that folder alongside the instructions
+            # lets the model join the two halves and reach the real path.
+            skill_dir = os.path.dirname(skill["path"])
+            header = (
+                f"Skill: {skill['name']} (located at {skill_dir})\n"
+                "Paths in the instructions below are relative to that folder."
+            )
+            messages.append({
+                "role": "user",
+                "content": header + "\n\n" + content,
+            })
 
     for _ in range(MAX_ITERATIONS):
         chat = client.chat.completions.create(
