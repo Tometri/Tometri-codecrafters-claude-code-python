@@ -391,6 +391,89 @@ def lsp_lookup(lsp_client, arguments):
     return "\n".join(lines)
 
 
+# Diagnostics feedback state. The server publishes reports
+# asynchronously; the client queues them behind a cursor. "current"
+# holds the latest accepted report per file, "shown" what the model
+# was last told, so unchanged issues aren't repeated every turn.
+DIAGNOSTICS_STATE = {"cursor": 0, "current": {}, "shown": {}}
+
+
+def poll_diagnostics(lsp_client):
+    """Collect new current diagnostics from the server's queue.
+
+    Returns formatted feedback for issues the model hasn't been shown,
+    or None when there's nothing new. A report whose version differs
+    from the last version sent for that file describes stale contents
+    and is ignored; a report with no version is accepted. The latest
+    accepted report replaces the previous one for its file, so an
+    empty diagnostics array clears earlier issues.
+    """
+    if lsp_client is None:
+        return None
+    response = lsp_client.notifications(
+        after=DIAGNOSTICS_STATE["cursor"], timeout_ms=0
+    )
+    # The cursor advances on every read, even empty or unrelated batches.
+    DIAGNOSTICS_STATE["cursor"] = response.get(
+        "cursor", DIAGNOSTICS_STATE["cursor"]
+    )
+    for notification in response.get("notifications", []):
+        if notification.get("method") != "textDocument/publishDiagnostics":
+            continue
+        params = notification.get("params", {})
+        uri = params.get("uri")
+        version = params.get("version")
+        if (
+            version is not None
+            and uri in DOCUMENT_VERSIONS
+            and version != DOCUMENT_VERSIONS[uri]
+        ):
+            continue
+        current = {}
+        for diagnostic in params.get("diagnostics", []):
+            start = diagnostic["range"]["start"]
+            key = (start["line"], start["character"], diagnostic["message"])
+            current[key] = diagnostic
+        DIAGNOSTICS_STATE["current"][uri] = current
+
+    new_by_file = {}
+    for uri, current in DIAGNOSTICS_STATE["current"].items():
+        shown = DIAGNOSTICS_STATE["shown"].get(uri, set())
+        new_keys = [key for key in current if key not in shown]
+        if new_keys:
+            path = Path(
+                urllib.parse.unquote(urllib.parse.urlparse(uri).path)
+            )
+            relative = os.path.relpath(path, Path.cwd())
+            new_by_file[relative] = sorted(new_keys)
+        # Whatever the current report holds is now the baseline: an
+        # issue that clears and later returns counts as new again.
+        DIAGNOSTICS_STATE["shown"][uri] = set(current)
+
+    if not new_by_file:
+        return None
+    lines = [
+        "<new-diagnostics>The following new diagnostic issues were detected:"
+    ]
+    for relative, keys in new_by_file.items():
+        lines.append("")
+        lines.append(f"{relative}:")
+        for line, character, message in keys:
+            lines.append(f"  [Line {line + 1}:{character + 1}] {message}")
+    lines.append("</new-diagnostics>")
+    return "\n".join(lines)
+
+
+def inject_diagnostics(messages, feedback):
+    """Append diagnostics feedback to the latest tool result, so it
+    reaches the model as part of the conversation it already has."""
+    for message in reversed(messages):
+        if message.get("role") == "tool":
+            message["content"] += "\n\n" + feedback
+            return
+    messages.append({"role": "user", "content": feedback})
+
+
 def parse_frontmatter(text):
     """Split a SKILL.md into (frontmatter dict, body string).
 
@@ -506,7 +589,14 @@ def run_agent(client, messages, tools, skills, lsp_client=None):
     the messages list (and the tools on offer) differ. Returns the
     final answer text, or None if the iteration cap was hit.
     """
+    diagnostics_extensions = 0
     for _ in range(MAX_ITERATIONS):
+        # Before each model request, pass along any new diagnostics
+        # the language server has published since the last check.
+        feedback = poll_diagnostics(lsp_client)
+        if feedback:
+            inject_diagnostics(messages, feedback)
+
         chat = client.chat.completions.create(
             model=MODEL,
             messages=messages,
@@ -523,7 +613,16 @@ def run_agent(client, messages, tools, skills, lsp_client=None):
         messages.append(message.model_dump(exclude_none=True))
 
         if not message.tool_calls:
-            # No tools requested: this is the final answer.
+            # No tools requested: normally the final answer. But if
+            # diagnostics arrived after the last check, the model
+            # hasn't seen them yet — hand them over and let it react
+            # instead of finishing blind. Capped so a server that
+            # keeps publishing can't loop the agent forever.
+            feedback = poll_diagnostics(lsp_client)
+            if feedback and diagnostics_extensions < 2:
+                diagnostics_extensions += 1
+                inject_diagnostics(messages, feedback)
+                continue
             return message.content or ""
 
         # Execute each requested tool and feed the result back to the model
@@ -613,7 +712,10 @@ def main():
             "content": (
                 "A language server is connected. Use the Write tool for "
                 "all file edits so the server's copy stays in sync; "
-                "edits made through Bash would leave its answers stale."
+                "edits made through Bash would leave its answers stale. "
+                "Tool results may carry <new-diagnostics> feedback from "
+                "the server, including problems in files you didn't "
+                "edit; use it to repair your edits."
             ),
         })
 
