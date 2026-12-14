@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import subprocess
 import sys
 
 from openai import OpenAI
@@ -52,6 +53,23 @@ TOOLS = [
             }
         }
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "Bash",
+            "description": "Execute a shell command",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The command to execute"
+                    }
+                },
+                "required": ["command"]
+            }
+        }
+    },
 ]
 
 
@@ -69,6 +87,21 @@ def execute_tool(tool_call):
         with open(arguments["file_path"], "w") as f:
             f.write(arguments["content"])
         return f"Wrote {len(arguments['content'])} bytes to {arguments['file_path']}"
+    if tool_call.function.name == "Bash":
+        # shell=True so the command runs exactly as the model wrote it,
+        # in this program's working directory. Capture both streams:
+        # the model needs stderr to understand failures.
+        result = subprocess.run(
+            arguments["command"],
+            shell=True,
+            capture_output=True,
+            text=True,
+        )
+        output = result.stdout + result.stderr
+        if output:
+            return output
+        # Silent success (e.g. rm): tell the model it worked.
+        return f"Command completed with exit code {result.returncode}"
     raise ValueError(f"Unknown tool: {tool_call.function.name}")
 
 
