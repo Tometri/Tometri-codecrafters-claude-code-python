@@ -4,6 +4,8 @@ import os
 import re
 import subprocess
 import sys
+import urllib.parse
+from pathlib import Path
 
 from openai import OpenAI
 
@@ -218,15 +220,82 @@ def execute_tool(tool_call, skills=(), client=None, lsp_client=None):
             )
             return header + "\n\n" + content
         if tool_call.function.name == "LSP":
-            # Placeholder for this stage: the client is connected and
-            # the tool advertised, but definition lookup isn't wired
-            # to the language server yet.
-            return "LSP is not implemented yet"
+            return lsp_go_to_definition(lsp_client, arguments)
         return f"Error: unknown tool: {tool_call.function.name}"
     except subprocess.TimeoutExpired:
         return f"Error: command timed out after {BASH_TIMEOUT_SECONDS} seconds"
-    except (json.JSONDecodeError, KeyError, OSError) as e:
+    except (json.JSONDecodeError, KeyError, OSError, RuntimeError) as e:
         return f"Error: {e}"
+
+
+# URIs already opened with the language server this run. The server
+# remembers documents for the connection and rejects a second didOpen
+# for the same URI, so each file is opened exactly once.
+OPENED_DOCUMENTS = set()
+
+
+def lsp_go_to_definition(lsp_client, arguments):
+    """Resolve a symbol's definition through the language server.
+
+    The model's input is one-based (editor-style); LSP positions are
+    zero-based. Convert on the way in, and convert the returned range
+    back to one-based on the way out.
+    """
+    if lsp_client is None:
+        return "Error: LSP client is not connected"
+    if arguments.get("operation") != "goToDefinition":
+        return f"Error: unsupported LSP operation: {arguments.get('operation')}"
+
+    path = Path(arguments["filePath"])
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    path = path.resolve()
+    # as_uri() percent-encodes special characters (spaces and the like).
+    uri = path.as_uri()
+
+    if uri not in OPENED_DOCUMENTS:
+        # The server needs the document's contents before its first
+        # lookup. Mark it open only after the notification succeeds.
+        lsp_client.notify("textDocument/didOpen", {
+            "textDocument": {
+                "uri": uri,
+                "languageId": lsp_client.extension_to_language.get(
+                    path.suffix, ""
+                ),
+                "version": 1,
+                "text": path.read_text(),
+            }
+        })
+        OPENED_DOCUMENTS.add(uri)
+
+    result = lsp_client.request("textDocument/definition", {
+        "textDocument": {"uri": uri},
+        "position": {
+            "line": arguments["line"] - 1,
+            "character": arguments["character"] - 1,
+        },
+    })
+
+    # The server may return one location, a list of them, or none.
+    if isinstance(result, list):
+        if not result:
+            return "No definition found"
+        result = result[0]
+    if not result:
+        return "No definition found"
+
+    target_uri = result.get("uri") or result.get("targetUri")
+    target_range = (
+        result.get("range")
+        or result.get("targetSelectionRange")
+        or result.get("targetRange")
+    )
+    start = target_range["start"]
+    target_path = Path(
+        urllib.parse.unquote(urllib.parse.urlparse(target_uri).path)
+    )
+    relative = os.path.relpath(target_path, Path.cwd())
+    return f"Defined in {relative}:{start['line'] + 1}:{start['character'] + 1}"
 
 
 def parse_frontmatter(text):
