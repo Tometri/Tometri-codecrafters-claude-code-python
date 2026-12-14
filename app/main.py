@@ -176,6 +176,17 @@ def discover_skills():
     return skills
 
 
+def load_skill_body(skill):
+    """Load a skill's body (level 2 disclosure) at invocation time.
+
+    Bodies stay on disk until the skill is actually invoked — that is
+    the whole point of progressive disclosure.
+    """
+    with open(skill["path"]) as f:
+        _frontmatter, body = parse_frontmatter(f.read())
+    return body
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("-p", required=True)
@@ -201,6 +212,20 @@ def main():
         messages.append({"role": "system", "content": "\n".join(lines)})
 
     messages.append({"role": "user", "content": args.p})
+
+    # Skill invocation: a prompt like "/beacon" (optionally followed by
+    # arguments) loads that skill's body into the conversation. Only the
+    # invoked skill's body is loaded — every other skill stays at level 1.
+    if args.p.startswith("/"):
+        parts = args.p[1:].split(None, 1)
+        invoked_name = parts[0] if parts else ""
+        invoked = next((s for s in skills if s["name"] == invoked_name), None)
+        if invoked is not None:
+            content = load_skill_body(invoked)
+            if len(parts) > 1:
+                # Text after the skill name is the request to apply it to.
+                content += "\n\n" + parts[1]
+            messages[-1] = {"role": "user", "content": content}
 
     for _ in range(MAX_ITERATIONS):
         chat = client.chat.completions.create(
