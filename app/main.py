@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import sys
 
@@ -48,11 +49,20 @@ def main():
     if not chat.choices or len(chat.choices) == 0:
         raise RuntimeError("no choices in response")
 
-    # You can use print statements as follows for debugging, they'll be visible when running tests.
-    print("Logs from your program will appear here!", file=sys.stderr)
+    message = chat.choices[0].message
 
-    # TODO: Uncomment the following line to pass the first stage
-    print(chat.choices[0].message.content)
+    if message.tool_calls:
+        # The model wants to use a tool. This stage: execute the first call.
+        tool_call = message.tool_calls[0]
+        if tool_call.function.name == "Read":
+            # arguments arrives as a JSON string, so parse it into a dict.
+            arguments = json.loads(tool_call.function.arguments)
+            with open(arguments["file_path"]) as f:
+                # Write the raw contents exactly — no extra newline, no labels.
+                sys.stdout.write(f.read())
+    else:
+        # Text-only response: print the model's reply.
+        print(message.content)
 
 
 if __name__ == "__main__":
