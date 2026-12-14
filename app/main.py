@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -187,6 +188,46 @@ def load_skill_body(skill):
     return body
 
 
+def substitute_arguments(body, arguments):
+    """Replace argument placeholders in a skill body.
+
+    $ARGUMENTS      -> everything after the skill name, as one string
+    $ARGUMENTS[n]   -> the nth argument (zero-based)
+    $n              -> shorthand for the nth argument
+
+    Arguments split on whitespace; missing ones become empty strings.
+    Returns (text, found) where found says whether any placeholder
+    was present.
+    """
+    positional = arguments.split()
+    found = False
+
+    def positional_value(index):
+        return positional[index] if index < len(positional) else ""
+
+    def replace_bracketed(match):
+        nonlocal found
+        found = True
+        return positional_value(int(match.group(1)))
+
+    def replace_all(match):
+        nonlocal found
+        found = True
+        return arguments
+
+    def replace_positional(match):
+        nonlocal found
+        found = True
+        return positional_value(int(match.group(1)))
+
+    # Order matters: $ARGUMENTS[n] first, or the plain $ARGUMENTS pass
+    # would rewrite its prefix and leave "[n]" dangling.
+    text = re.sub(r"\$ARGUMENTS\[(\d+)\]", replace_bracketed, body)
+    text = re.sub(r"\$ARGUMENTS\b", replace_all, text)
+    text = re.sub(r"\$(\d+)", replace_positional, text)
+    return text, found
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("-p", required=True)
@@ -221,10 +262,14 @@ def main():
         invoked_name = parts[0] if parts else ""
         invoked = next((s for s in skills if s["name"] == invoked_name), None)
         if invoked is not None:
-            content = load_skill_body(invoked)
-            if len(parts) > 1:
-                # Text after the skill name is the request to apply it to.
-                content += "\n\n" + parts[1]
+            arguments = parts[1] if len(parts) > 1 else ""
+            content, found = substitute_arguments(
+                load_skill_body(invoked), arguments
+            )
+            if arguments and not found:
+                # The body takes no placeholders: pass the request along
+                # after the instructions so it isn't lost.
+                content += "\n\n" + arguments
             messages[-1] = {"role": "user", "content": content}
 
     for _ in range(MAX_ITERATIONS):
