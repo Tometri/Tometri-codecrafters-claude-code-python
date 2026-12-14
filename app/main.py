@@ -7,6 +7,14 @@ import sys
 
 from openai import OpenAI
 
+# Supplied by the challenge at app/lsp_client.py. Guarded so this file
+# still runs where the client isn't present (it then counts as
+# unconfigured, same as from_environment() returning None).
+try:
+    from lsp_client import LSPClient
+except ImportError:
+    LSPClient = None
+
 # CodeCrafters sets OPENROUTER_API_KEY and OPENROUTER_BASE_URL when it runs your tests.
 # To run your program locally, set OPENROUTER_API_KEY to your own OpenRouter key.
 API_KEY = os.getenv("OPENROUTER_API_KEY")
@@ -102,8 +110,43 @@ SKILL_TOOL = {
     }
 }
 
+# Advertised only when the LSP client connected. Arguments point at a
+# spot in a file (1-based line and character, as in an editor), not a
+# bare symbol name, so same-named symbols in different files stay distinct.
+LSP_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "LSP",
+        "description": "Returns the file, line, and character where a symbol is defined.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "operation": {
+                    "type": "string",
+                    "enum": ["goToDefinition"]
+                },
+                "filePath": {
+                    "type": "string",
+                    "description": "Absolute path, or a path relative to the agent's current working directory."
+                },
+                "line": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "1-based line number of the symbol."
+                },
+                "character": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "1-based character offset in UTF-16 code units (same as character count for ASCII)."
+                }
+            },
+            "required": ["operation", "filePath", "line", "character"]
+        }
+    }
+}
 
-def execute_tool(tool_call, skills=(), client=None):
+
+def execute_tool(tool_call, skills=(), client=None, lsp_client=None):
     """Run one tool call and return its result as a string.
 
     Failures return an "Error: ..." string instead of raising: the model
@@ -160,13 +203,20 @@ def execute_tool(tool_call, skills=(), client=None):
             if skill.get("context") == "fork":
                 # The skill asks for a subagent: its body never enters
                 # this conversation. Only the answer comes back.
-                return run_forked_skill(client, skill, content, skills)
+                return run_forked_skill(
+                    client, skill, content, skills, lsp_client
+                )
             skill_dir = os.path.dirname(skill["path"])
             header = (
                 f"Skill: {skill['name']} (located at {skill_dir})\n"
                 "Paths in the instructions below are relative to that folder."
             )
             return header + "\n\n" + content
+        if tool_call.function.name == "LSP":
+            # Placeholder for this stage: the client is connected and
+            # the tool advertised, but definition lookup isn't wired
+            # to the language server yet.
+            return "LSP is not implemented yet"
         return f"Error: unknown tool: {tool_call.function.name}"
     except subprocess.TimeoutExpired:
         return f"Error: command timed out after {BASH_TIMEOUT_SECONDS} seconds"
@@ -282,7 +332,7 @@ def substitute_arguments(body, arguments):
     return text, found
 
 
-def run_agent(client, messages, tools, skills):
+def run_agent(client, messages, tools, skills, lsp_client=None):
     """Run the agent loop over a conversation until a final answer.
 
     The main conversation and every subagent run this same loop; only
@@ -312,7 +362,7 @@ def run_agent(client, messages, tools, skills):
         # Execute each requested tool and feed the result back to the model
         # instead of printing it. The tool_call_id links result to request.
         for tool_call in message.tool_calls:
-            result = execute_tool(tool_call, skills, client)
+            result = execute_tool(tool_call, skills, client, lsp_client)
             messages.append({
                 "role": "tool",
                 "tool_call_id": tool_call.id,
@@ -322,7 +372,7 @@ def run_agent(client, messages, tools, skills):
     return None
 
 
-def run_forked_skill(client, skill, body, skills):
+def run_forked_skill(client, skill, body, skills, lsp_client=None):
     """Run a context: fork skill in a subagent and return its answer.
 
     The subagent's conversation starts empty: it receives the skill's
@@ -331,7 +381,12 @@ def run_forked_skill(client, skill, body, skills):
     skill can't fork again. Only the answer crosses back.
     """
     subagent_messages = [{"role": "user", "content": body}]
-    answer = run_agent(client, subagent_messages, TOOLS, skills)
+    # Every model request advertises the LSP tool when connected,
+    # subagent requests included.
+    subagent_tools = TOOLS + ([LSP_TOOL] if lsp_client is not None else [])
+    answer = run_agent(
+        client, subagent_messages, subagent_tools, skills, lsp_client
+    )
     if answer is None:
         return (
             f"Error: skill {skill['name']} ran in a separate context "
@@ -353,6 +408,13 @@ def main():
 
     client = OpenAI(api_key=API_KEY, base_url=BASE_URL)
 
+    # Connect the supplied LSP client before the first model request and
+    # keep it for the whole run. None means unconfigured: the agent then
+    # continues with its existing tools and doesn't advertise LSP.
+    lsp_client = LSPClient.from_environment() if LSPClient else None
+    if lsp_client is not None:
+        print("LSP client connected", file=sys.stderr)
+
     # The conversation history. It persists across loop iterations and grows:
     # system prompt, user prompt, assistant replies, tool results, ...
     messages = []
@@ -372,8 +434,11 @@ def main():
         ]
         messages.append({"role": "system", "content": "\n".join(lines)})
 
-    # The Skill tool is advertised only when there are skills to load.
+    # The Skill tool is advertised only when there are skills to load;
+    # the LSP tool only when the client connected.
     tools = TOOLS + ([SKILL_TOOL] if skills else [])
+    if lsp_client is not None:
+        tools = tools + [LSP_TOOL]
 
     messages.append({"role": "user", "content": args.p})
 
@@ -418,7 +483,7 @@ def main():
                 messages.append({
                     "role": "user",
                     "content": run_forked_skill(
-                        client, skill, content, skills
+                        client, skill, content, skills, lsp_client
                     ),
                 })
                 continue
@@ -440,7 +505,7 @@ def main():
                 "content": header + "\n\n" + content,
             })
 
-    answer = run_agent(client, messages, tools, skills)
+    answer = run_agent(client, messages, tools, skills, lsp_client)
     if answer is None:
         # The model never stopped requesting tools. Say so on stderr
         # (stdout stays clean) instead of looping until quota or timeout.
