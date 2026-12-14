@@ -78,8 +78,32 @@ TOOLS = [
     },
 ]
 
+# Advertised only when skills were discovered: it is the model's way to
+# ask for a skill body (level 2 disclosure) on its own initiative.
+SKILL_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "Skill",
+        "description": "Load a skill's instructions into the conversation",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "The name of the skill to use"
+                },
+                "args": {
+                    "type": "string",
+                    "description": "Optional arguments for the skill"
+                }
+            },
+            "required": ["name"]
+        }
+    }
+}
 
-def execute_tool(tool_call):
+
+def execute_tool(tool_call, skills=()):
     """Run one tool call and return its result as a string.
 
     Failures return an "Error: ..." string instead of raising: the model
@@ -116,6 +140,29 @@ def execute_tool(tool_call):
                 return output
             # Silent success (e.g. rm): tell the model it worked.
             return f"Command completed with exit code {result.returncode}"
+        if tool_call.function.name == "Skill":
+            # The model chose a skill by matching the request against the
+            # advertised descriptions. Return that skill's body — and only
+            # that one — as the tool result, with the same folder header
+            # a slash invocation gets so relative paths still resolve.
+            skill = next(
+                (s for s in skills if s["name"] == arguments["name"]), None
+            )
+            if skill is None:
+                available = ", ".join(s["name"] for s in skills) or "none"
+                return (
+                    f"Error: unknown skill: {arguments['name']}. "
+                    f"Available skills: {available}"
+                )
+            content, _found = substitute_arguments(
+                load_skill_body(skill), arguments.get("args", "")
+            )
+            skill_dir = os.path.dirname(skill["path"])
+            header = (
+                f"Skill: {skill['name']} (located at {skill_dir})\n"
+                "Paths in the instructions below are relative to that folder."
+            )
+            return header + "\n\n" + content
         return f"Error: unknown tool: {tool_call.function.name}"
     except subprocess.TimeoutExpired:
         return f"Error: command timed out after {BASH_TIMEOUT_SECONDS} seconds"
@@ -250,7 +297,15 @@ def main():
         lines = ["You have access to the following skills:", ""]
         for skill in skills:
             lines.append(f"- {skill['name']}: {skill['description']}")
+        lines += [
+            "",
+            "If a skill matches the user's request, call the Skill tool with its name",
+            "and follow the instructions it returns.",
+        ]
         messages.append({"role": "system", "content": "\n".join(lines)})
+
+    # The Skill tool is advertised only when there are skills to load.
+    tools = TOOLS + ([SKILL_TOOL] if skills else [])
 
     messages.append({"role": "user", "content": args.p})
 
@@ -303,7 +358,7 @@ def main():
         chat = client.chat.completions.create(
             model=MODEL,
             messages=messages,
-            tools=TOOLS,
+            tools=tools,
         )
 
         if not chat.choices or len(chat.choices) == 0:
@@ -323,7 +378,7 @@ def main():
         # Execute each requested tool and feed the result back to the model
         # instead of printing it. The tool_call_id links result to request.
         for tool_call in message.tool_calls:
-            result = execute_tool(tool_call)
+            result = execute_tool(tool_call, skills)
             messages.append({
                 "role": "tool",
                 "tool_call_id": tool_call.id,
